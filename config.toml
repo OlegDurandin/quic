@@ -1,0 +1,48 @@
+# quic-bridge configuration. Relative paths are resolved against this file.
+
+[listen]
+# Loopback only. A non-loopback address is refused unless
+# allow_non_loopback = true is set explicitly.
+addr = "127.0.0.1:8443"
+max_connections = 1024
+
+# TLS termination for the allow-listed test domains below (direct TLS to the
+# listener, and TLS inside CONNECT tunnels). Generate with:
+#   cargo run -- gen-certs --out certs --domain test.local
+[tls]
+cert = "certs/bridge.pem"
+key = "certs/bridge-key.pem"
+
+[outbound]
+# direct_http3 (default) | http3_gateway (see config.gateway.toml) | direct_tcp (explicit only)
+mode = "direct_http3"
+# Must be true before mode = "direct_tcp" is accepted. Never a silent fallback.
+allow_tcp = false
+connect_timeout_ms = 5000
+response_timeout_ms = 30000
+idle_timeout_ms = 30000
+keep_alive_ms = 10000
+# Public CAs (webpki-roots) plus the local test CA for the test origin.
+use_webpki_roots = true
+extra_ca = ["certs/ca.pem"]
+
+# HTTP/3 CONNECT gateway for TCP-only sites (used by routes with
+# mode = "http3_gateway"; full example in config.gateway.toml):
+# [outbound.gateway]
+# addr = "127.0.0.1:4434"
+# server_name = "localhost"
+# token_env = "QUIC_BRIDGE_GATEWAY_TOKEN"
+
+[limits]
+body_buffer_chunks = 8
+max_header_bytes = 65536
+h2_max_concurrent_streams = 128
+
+# Only these domains are forwarded; everything else gets 403.
+[[route]]
+domain = "test.local"
+upstream = "127.0.0.1:4433"   # the local test origin (UDP)
+
+# A public HTTP/3 site, verified against webpki-roots (needs internet + UDP/443):
+# [[route]]
+# domain = "cloudflare-quic.com"

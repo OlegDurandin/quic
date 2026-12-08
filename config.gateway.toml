@@ -1,0 +1,48 @@
+# quic-bridge: ChatGPT and Qwen through the HTTP/3 CONNECT gateway.
+#
+#   Chrome ──CONNECT──▶ bridge 127.0.0.1:8444 ══QUIC/HTTP3══▶ gateway ──TCP──▶ site
+#
+# The browser's TLS runs end-to-end through the tunnel: the bridge decrypts
+# nothing and needs no certificate for these sites.
+#
+# Start everything with:  scripts/run-gateway-local.sh
+# Then:                   CONFIG=config.gateway.toml scripts/chrome.sh https://chatgpt.com/
+#
+# NOTE: with the gateway on this machine, the gateway's TCP connections leave
+# from here as well. Move the gateway to a server outside your network and
+# change [outbound.gateway] addr to make only QUIC/UDP leave this computer.
+
+[listen]
+addr = "127.0.0.1:8444"
+
+[outbound]
+mode = "http3_gateway"
+use_webpki_roots = true
+extra_ca = ["certs/ca.pem"]      # trusts the local gateway's test certificate
+connect_timeout_ms = 5000
+response_timeout_ms = 15000
+idle_timeout_ms = 60000
+keep_alive_ms = 10000
+
+[outbound.gateway]
+addr = "127.0.0.1:4434"          # UDP; e.g. "203.0.113.10:443" for a remote gateway
+server_name = "localhost"        # name in the gateway's certificate
+token_env = "QUIC_BRIDGE_GATEWAY_TOKEN"
+
+# ChatGPT
+[[route]]
+domain = "*.chatgpt.com"
+[[route]]
+domain = "*.oaistatic.com"
+[[route]]
+domain = "*.oaiusercontent.com"
+[[route]]
+domain = "*.openai.com"
+
+# Qwen
+[[route]]
+domain = "*.qwen.ai"
+[[route]]
+domain = "*.alicdn.com"
+[[route]]
+domain = "*.aliyuncs.com"
