@@ -70,7 +70,7 @@ CONFIG=config.gateway.toml ./scripts/chrome.sh https://chatgpt.com/ https://chat
 
 В этом окне:
 
-- через мост идут только домены из [config.gateway.toml](config.gateway.toml): `*.chatgpt.com`, `*.openai.com`, `*.oaistatic.com`, `*.oaiusercontent.com`, `*.qwen.ai`, `*.alicdn.com`, `*.aliyuncs.com`;
+- через мост идут только домены из [config.gateway.toml](config.gateway.toml): `*.chatgpt.com`, `*.openai.com`, `*.oaistatic.com`, `*.oaiusercontent.com`, `*.qwen.ai`, `*.alicdn.com`, `*.aliyuncs.com`, `*.darkvision-sec.com`;
 - остальные сайты открываются напрямую.
 
 Профиль сохраняется между запусками. Войти в ChatGPT и Qwen нужно один раз, при первом запуске.

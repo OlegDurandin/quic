@@ -46,3 +46,7 @@ domain = "*.qwen.ai"
 domain = "*.alicdn.com"
 [[route]]
 domain = "*.aliyuncs.com"
+
+# darkvision-sec.com
+[[route]]
+domain = "*.darkvision-sec.com"
