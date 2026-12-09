@@ -221,7 +221,7 @@ async fn handle(
     }
     stats.tunnels_opened.fetch_add(1, Ordering::Relaxed);
     let (send, recv) = stream.split();
-    let (up, down) = relay(tcp, send, recv).await;
+    let (up, down) = relay(tcp, send, recv, opts.idle_timeout).await;
     stats.bytes_up.fetch_add(up, Ordering::Relaxed);
     stats.bytes_down.fetch_add(down, Ordering::Relaxed);
     tracing::info!(target: "quic_bridge::gateway", dest = %dest, %remote, transport_out = "TCP",
@@ -342,11 +342,20 @@ async fn connect_with_retry(addr: SocketAddr) -> std::io::Result<TcpStream> {
     }
 }
 
-/// Relay until both directions close; returns (client→dest, dest→client) bytes.
-async fn relay(tcp: TcpStream, mut send: ServerSend, mut recv: ServerRecv) -> (u64, u64) {
+/// Relay until both directions close; returns (client→dest, dest→client)
+/// bytes. After the client half-closes, the destination may keep sending as
+/// long as it makes progress; it is cut off after `idle` without data.
+async fn relay(
+    tcp: TcpStream,
+    mut send: ServerSend,
+    mut recv: ServerRecv,
+    idle: Duration,
+) -> (u64, u64) {
     let (mut rd, mut wr) = tcp.into_split();
 
     // destination → client (over QUIC)
+    let down_progress = Arc::new(AtomicU64::new(0));
+    let progress = down_progress.clone();
     let mut down = tokio::spawn(async move {
         let mut total = 0u64;
         let mut buf = BytesMut::with_capacity(READ_CHUNK);
@@ -359,6 +368,7 @@ async fn relay(tcp: TcpStream, mut send: ServerSend, mut recv: ServerRecv) -> (u
                 }
                 Ok(n) => {
                     total += n as u64;
+                    progress.store(total, Ordering::Relaxed);
                     if send.send_data(buf.split().freeze()).await.is_err() {
                         return total;
                     }
@@ -395,8 +405,16 @@ async fn relay(tcp: TcpStream, mut send: ServerSend, mut recv: ServerRecv) -> (u
     };
 
     let down_total = if up_ok {
-        // Client half-closed: let the destination finish its response.
-        (&mut down).await.unwrap_or(0)
+        // Client half-closed: let the destination finish its response, as
+        // long as it keeps sending.
+        match crate::outbound::tunnel::wait_while_active(&mut down, &down_progress, idle).await {
+            Some(res) => res.unwrap_or(0),
+            None => {
+                tracing::debug!(target: "quic_bridge::gateway",
+                    "destination idle after client half-close; closing tunnel");
+                down_progress.load(Ordering::Relaxed)
+            }
+        }
     } else {
         down.abort();
         0

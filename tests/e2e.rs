@@ -669,3 +669,129 @@ async fn upstream_status_codes_are_preserved() {
         assert!(resp.headers().get("x-bridge-error").is_none());
     }
 }
+
+#[tokio::test]
+async fn udp_counters_do_not_drop_when_a_quic_connection_closes() {
+    init();
+    let pki = certs::generate(&temp_dir("pki"), &[DOMAIN.to_string()]).unwrap();
+    let (origin_addr, _) = start_origin(&pki);
+    // Short idle timeout and no keep-alive: the upstream connection closes
+    // by itself shortly after the request.
+    let (bridge, state) = start_bridge(
+        &pki,
+        &origin_addr.to_string(),
+        "idle_timeout_ms = 300\n        keep_alive_ms = 0",
+    )
+    .await;
+
+    let mut c = h1_plain(bridge).await;
+    let resp = c
+        .send_request(get(&format!("http://{DOMAIN}/large?bytes=200000")))
+        .await
+        .unwrap();
+    assert_eq!(body_bytes(resp).await.len(), 200_000);
+
+    let open = state.snapshot();
+    assert_eq!(open.quic_connections_open, 1);
+    assert!(open.udp_tx_datagrams > 0, "{open:?}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut prev = open.clone();
+    loop {
+        let s = state.snapshot();
+        assert!(
+            s.udp_tx_datagrams >= prev.udp_tx_datagrams,
+            "{prev:?} -> {s:?}"
+        );
+        assert!(s.udp_tx_bytes >= prev.udp_tx_bytes, "{prev:?} -> {s:?}");
+        assert!(s.udp_rx_bytes >= prev.udp_rx_bytes, "{prev:?} -> {s:?}");
+        if s.quic_connections_open == 0 {
+            assert!(s.udp_tx_datagrams >= open.udp_tx_datagrams);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "QUIC connection did not idle out"
+        );
+        prev = s;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// CONNECT to a non-443 port on a direct_http3 route without `upstream`:
+/// the bridge must dial that port, not 443.
+#[tokio::test]
+async fn connect_port_is_used_as_the_quic_destination() {
+    init();
+    let pki = certs::generate(&temp_dir("pki"), &[DOMAIN.to_string()]).unwrap();
+    let (origin_addr, stats) = start_origin(&pki);
+    let port = origin_addr.port();
+    // Certificates also cover "localhost"; the route has no `upstream`.
+    let toml = format!(
+        r#"
+        [listen]
+        addr = "127.0.0.1:0"
+        [tls]
+        cert = "{bc}"
+        key = "{bk}"
+        [outbound]
+        use_webpki_roots = false
+        extra_ca = ["{ca}"]
+        connect_timeout_ms = 3000
+        [[route]]
+        domain = "localhost"
+        connect_ports = [{port}]
+        "#,
+        bc = pki.bridge_cert.display(),
+        bk = pki.bridge_key.display(),
+        ca = pki.ca_cert.display(),
+    );
+    let bridge = Bridge::bind(toml::from_str::<Config>(&toml).unwrap())
+        .await
+        .unwrap();
+    let addr = bridge.local_addr();
+    let state = bridge.state();
+    tokio::spawn(bridge.run(std::future::pending()));
+
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(
+        format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        tcp.read_exact(&mut byte).await.unwrap();
+        head.push(byte[0]);
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+    let tls = client_tls(&pki, b"http/1.1")
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let mut c = h1_over(tls).await;
+    let resp = c
+        .send_request(
+            Request::get("/headers")
+                .header("host", format!("localhost:{port}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "{:?}",
+        resp.headers().get("x-bridge-error")
+    );
+    let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+    assert!(body.contains(&format!("localhost:{port}")), "{body}");
+    assert_eq!(stats.requests.load(Ordering::Relaxed), 1);
+    assert_eq!(state.snapshot().quic_connections_opened, 1);
+}

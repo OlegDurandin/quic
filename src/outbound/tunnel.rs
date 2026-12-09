@@ -8,6 +8,7 @@
 //! for the destination.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
@@ -24,8 +25,6 @@ use crate::error::BridgeError;
 use crate::metrics::RequestTracker;
 
 const READ_CHUNK: usize = 32 * 1024;
-/// After one direction ends, how long the other may keep going.
-const HALF_CLOSE_GRACE: Duration = Duration::from_secs(30);
 
 pub struct GatewayClient {
     target: UpstreamTarget,
@@ -116,15 +115,24 @@ impl GatewayClient {
 }
 
 /// Copy bytes between the client connection and the gateway stream until
-/// both directions are closed.
-pub async fn relay<IO>(io: IO, mut send: H3Send, mut recv: H3Recv, tracker: Arc<RequestTracker>)
-where
+/// both directions are closed. Once the gateway → client direction has
+/// ended, the client → gateway direction is closed only after `idle` passes
+/// without any data from the client; an active upload is never cut.
+pub async fn relay<IO>(
+    io: IO,
+    mut send: H3Send,
+    mut recv: H3Recv,
+    tracker: Arc<RequestTracker>,
+    idle: Duration,
+) where
     IO: AsyncRead + AsyncWrite + Send + 'static,
 {
     let (mut rd, mut wr) = tokio::io::split(io);
 
     // client → gateway
     let up_tracker = tracker.clone();
+    let up_progress = Arc::new(AtomicU64::new(0));
+    let progress = up_progress.clone();
     let mut up = tokio::spawn(async move {
         let mut buf = BytesMut::with_capacity(READ_CHUNK);
         loop {
@@ -136,6 +144,7 @@ where
                 }
                 Ok(n) => {
                     up_tracker.add_request_bytes(n);
+                    progress.fetch_add(n as u64, Ordering::Relaxed);
                     // `split().freeze()` hands the filled bytes over without copying.
                     if let Err(e) = send.send_data(buf.split().freeze()).await {
                         up_tracker.set_error(format!("gateway stream closed: {e}"));
@@ -176,13 +185,38 @@ where
     };
 
     if down_ok {
-        if tokio::time::timeout(HALF_CLOSE_GRACE, &mut up)
+        if wait_while_active(&mut up, &up_progress, idle)
             .await
-            .is_err()
+            .is_none()
         {
-            up.abort();
+            tracker.set_error(format!(
+                "tunnel closed: client idle for {} ms after the server finished",
+                idle.as_millis()
+            ));
         }
     } else {
         up.abort();
+    }
+}
+
+/// Wait for `task` to finish while `progress` keeps growing. Returns the
+/// task's result, or `None` (after aborting the task) once a full `idle`
+/// period passes without progress.
+pub async fn wait_while_active<T>(
+    task: &mut tokio::task::JoinHandle<T>,
+    progress: &AtomicU64,
+    idle: Duration,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    let mut seen = progress.load(Ordering::Relaxed);
+    loop {
+        if let Ok(res) = tokio::time::timeout(idle, &mut *task).await {
+            return Some(res);
+        }
+        let now = progress.load(Ordering::Relaxed);
+        if now == seen {
+            task.abort();
+            return None;
+        }
+        seen = now;
     }
 }

@@ -20,10 +20,12 @@ pub struct Metrics {
     pub quic_connections_reused: AtomicU64,
     pub request_bytes: AtomicU64,
     pub response_bytes: AtomicU64,
-    /// UDP payload bytes sent/received by closed QUIC connections (open
-    /// connections are added on snapshot by the pool).
+    /// UDP payload bytes and datagrams sent/received by closed QUIC
+    /// connections (open connections are added on snapshot by the pool), so
+    /// the `_total` counters never go down.
     pub udp_tx_bytes_closed: AtomicU64,
     pub udp_rx_bytes_closed: AtomicU64,
+    pub udp_tx_datagrams_closed: AtomicU64,
 }
 
 /// A point-in-time copy of the counters plus live QUIC stats.
@@ -68,7 +70,7 @@ impl Metrics {
             response_bytes: l(&self.response_bytes),
             udp_tx_bytes: l(&self.udp_tx_bytes_closed),
             udp_rx_bytes: l(&self.udp_rx_bytes_closed),
-            udp_tx_datagrams: 0,
+            udp_tx_datagrams: l(&self.udp_tx_datagrams_closed),
         }
     }
 }

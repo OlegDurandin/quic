@@ -190,6 +190,16 @@ pub struct LimitsConfig {
     /// Max concurrent HTTP/2 streams per inbound connection.
     #[serde(default = "default_h2_max_streams")]
     pub h2_max_concurrent_streams: u32,
+    /// CONNECT tunnels: once one direction has closed, the other is closed
+    /// after this long without any data. Active transfers are never cut.
+    #[serde(default = "default_tunnel_idle_timeout_ms")]
+    pub tunnel_idle_timeout_ms: u64,
+}
+
+impl LimitsConfig {
+    pub fn tunnel_idle_timeout(&self) -> Duration {
+        Duration::from_millis(self.tunnel_idle_timeout_ms)
+    }
 }
 
 impl Default for LimitsConfig {
@@ -198,6 +208,7 @@ impl Default for LimitsConfig {
             body_buffer_chunks: default_body_buffer_chunks(),
             max_header_bytes: default_max_header_bytes(),
             h2_max_concurrent_streams: default_h2_max_streams(),
+            tunnel_idle_timeout_ms: default_tunnel_idle_timeout_ms(),
         }
     }
 }
@@ -215,7 +226,8 @@ pub struct Route {
     /// Ports allowed in CONNECT requests for this route.
     #[serde(default = "default_connect_ports")]
     pub connect_ports: Vec<u16>,
-    /// Optional `host:port` to dial over QUIC instead of `domain:443`.
+    /// Optional `host:port` to dial over QUIC instead of the requested host
+    /// (port 443, or the port named in CONNECT).
     #[serde(default)]
     pub upstream: Option<String>,
     /// TLS server name to verify; defaults to `domain`.
@@ -241,11 +253,13 @@ impl Route {
         }
     }
 
-    /// QUIC dial target for direct HTTP/3 to `host` (the matched host name).
-    pub fn dial_target(&self, host: &str) -> String {
-        self.upstream
-            .clone()
-            .unwrap_or_else(|| format!("{host}:443"))
+    /// QUIC dial target for direct HTTP/3 to `host:port` (the matched host
+    /// name and the requested port: the CONNECT port, otherwise 443).
+    pub fn dial_target(&self, host: &str, port: u16) -> String {
+        match &self.upstream {
+            Some(u) => u.clone(),
+            None => format!("{host}:{port}"),
+        }
     }
 
     pub fn tls_server_name<'a>(&'a self, host: &'a str) -> &'a str {
@@ -286,6 +300,9 @@ fn default_max_header_bytes() -> usize {
 }
 fn default_h2_max_streams() -> u32 {
     128
+}
+fn default_tunnel_idle_timeout_ms() -> u64 {
+    30_000
 }
 
 impl Config {
@@ -359,6 +376,9 @@ impl Config {
         }
         if self.limits.body_buffer_chunks == 0 {
             bail!("limits.body_buffer_chunks must be > 0");
+        }
+        if self.limits.tunnel_idle_timeout_ms == 0 {
+            bail!("limits.tunnel_idle_timeout_ms must be > 0");
         }
         Ok(())
     }

@@ -88,7 +88,7 @@ async fn forward(
     let target = request::resolve_target(&state.config, &parts, ctx.tunnel.as_ref())?;
     let out_req = request::build_h3_request(&parts, &target)?;
     let upstream = UpstreamTarget {
-        dial: target.route.dial_target(&target.host),
+        dial: target.route.dial_target(&target.host, target.port),
         server_name: target.route.tls_server_name(&target.host).to_owned(),
     };
     let mode = state.config.mode_for(&target.route);

@@ -12,6 +12,8 @@ use crate::error::BridgeError;
 pub struct ResolvedTarget {
     /// Lower-cased host name without port.
     pub host: String,
+    /// Destination port: the CONNECT port inside a tunnel, otherwise 443.
+    pub port: u16,
     /// Value for the HTTP/3 `:authority` pseudo-header.
     pub authority: Authority,
     pub route: Route,
@@ -30,9 +32,10 @@ fn split_host(authority: &str) -> Result<String, BridgeError> {
 ///   Host/`:authority` in the request must name the same host;
 /// * otherwise the absolute-form URI / HTTP/2 `:authority`, then `Host`.
 ///
-/// The upstream `:authority` is the bare host: the dial address comes from
-/// the route, and the inbound port (proxy or bridge listener) is meaningless
-/// to the origin.
+/// Inside a tunnel the CONNECT port is kept: it is where the client asked to
+/// go. Outside a tunnel the inbound port (proxy or bridge listener) means
+/// nothing to the origin, so the port is 443. The upstream `:authority`
+/// carries the port only when it is not 443.
 pub fn resolve_target(
     cfg: &Config,
     parts: &request::Parts,
@@ -77,11 +80,18 @@ pub fn resolve_target(
         .route_for(&host)
         .ok_or_else(|| BridgeError::NotAllowed(host.clone()))?
         .clone();
-    let authority: Authority = host
+    let port = tunnel.and_then(Authority::port_u16).unwrap_or(443);
+    let authority_str = if port == 443 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let authority: Authority = authority_str
         .parse()
         .map_err(|_| BridgeError::BadRequest(format!("invalid host {host:?}")))?;
     Ok(ResolvedTarget {
         host,
+        port,
         authority,
         route,
     })
@@ -183,6 +193,35 @@ mod tests {
                 .unwrap(),
         );
         assert!(resolve_target(&cfg(), &bad, Some(&tunnel)).is_err());
+    }
+
+    #[test]
+    fn tunnel_port_is_kept() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [[route]]
+            domain = "example.org"
+            connect_ports = [443, 8443]
+            "#,
+        )
+        .unwrap();
+        let p = parts(Request::get("/").body(()).unwrap());
+
+        let tunnel: Authority = "example.org:8443".parse().unwrap();
+        let t = resolve_target(&cfg, &p, Some(&tunnel)).unwrap();
+        assert_eq!(t.port, 8443);
+        assert_eq!(t.authority.as_str(), "example.org:8443");
+        assert_eq!(t.route.dial_target(&t.host, t.port), "example.org:8443");
+
+        let tunnel: Authority = "example.org:443".parse().unwrap();
+        let t = resolve_target(&cfg, &p, Some(&tunnel)).unwrap();
+        assert_eq!(t.authority.as_str(), "example.org");
+        assert_eq!(t.route.dial_target(&t.host, t.port), "example.org:443");
+
+        // Outside a tunnel the inbound port is not the destination port.
+        let p = parts(Request::get("http://example.org:8080/").body(()).unwrap());
+        let t = resolve_target(&cfg, &p, None).unwrap();
+        assert_eq!(t.route.dial_target(&t.host, t.port), "example.org:443");
     }
 
     #[test]

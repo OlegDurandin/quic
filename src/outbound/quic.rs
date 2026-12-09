@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
@@ -15,6 +17,9 @@ use crate::config::OutboundConfig;
 use crate::error::BridgeError;
 
 pub const ALPN_H3: &[u8] = b"h3";
+
+/// Delay before racing the next resolved address (RFC 8305 suggests 250 ms).
+pub const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
 /// A freshly established QUIC connection.
 pub struct Connected {
@@ -146,37 +151,88 @@ impl QuicConnector {
             });
         }
 
+        self.connect_addrs(addrs, target).await
+    }
+
+    /// Race QUIC handshakes to the resolved addresses (in the spirit of
+    /// Happy Eyeballs, RFC 8305): the next address starts after
+    /// [`ATTEMPT_DELAY`] or as soon as an earlier attempt fails, and the first
+    /// successful handshake wins. One silent address (e.g. broken IPv6) thus
+    /// cannot use up the whole connect timeout, which still bounds the total.
+    pub async fn connect_addrs(
+        &self,
+        addrs: Vec<SocketAddr>,
+        target: &UpstreamTarget,
+    ) -> Result<(quinn::Connection, SocketAddr), BridgeError> {
+        let mut pending = addrs.into_iter();
+        let mut inflight = FuturesUnordered::new();
         let mut last_err = None;
-        for addr in addrs {
-            let endpoint = match addr {
-                SocketAddr::V4(_) => self.v4.as_ref(),
-                SocketAddr::V6(_) => self.v6.as_ref(),
-            };
-            let Some(endpoint) = endpoint else { continue };
-            tracing::debug!(%addr, server_name = %target.server_name, "QUIC connecting");
-            let connecting = match endpoint.connect_with(
-                self.client_config.clone(),
-                addr,
-                &target.server_name,
-            ) {
-                Ok(c) => c,
-                Err(e) => {
-                    last_err = Some(BridgeError::QuicConnect {
-                        target: target.dial.clone(),
-                        reason: e.to_string(),
-                    });
-                    continue;
+        loop {
+            if inflight.is_empty() {
+                match pending.next() {
+                    Some(addr) => inflight.push(self.attempt(addr, target)),
+                    None => break,
                 }
-            };
-            match connecting.await {
-                Ok(conn) => return Ok((conn, addr)),
-                Err(e) => last_err = Some(classify_connection_error(&target.dial, &e)),
+            }
+            let more = pending.len() > 0;
+            tokio::select! {
+                Some(res) = inflight.next() => match res {
+                    Ok(v) => return Ok(v),
+                    Err(e) => {
+                        last_err = Some(e);
+                        if let Some(addr) = pending.next() {
+                            inflight.push(self.attempt(addr, target));
+                        }
+                    }
+                },
+                () = tokio::time::sleep(ATTEMPT_DELAY), if more => {
+                    if let Some(addr) = pending.next() {
+                        inflight.push(self.attempt(addr, target));
+                    }
+                }
             }
         }
         Err(last_err.unwrap_or_else(|| BridgeError::QuicConnect {
             target: target.dial.clone(),
             reason: "no usable address family".into(),
         }))
+    }
+
+    /// One handshake attempt to `addr`.
+    fn attempt(
+        &self,
+        addr: SocketAddr,
+        target: &UpstreamTarget,
+    ) -> impl Future<Output = Result<(quinn::Connection, SocketAddr), BridgeError>> + use<> {
+        let endpoint = match addr {
+            SocketAddr::V4(_) => self.v4.clone(),
+            SocketAddr::V6(_) => self.v6.clone(),
+        };
+        let client_config = self.client_config.clone();
+        let dial = target.dial.clone();
+        let server_name = target.server_name.clone();
+        async move {
+            let Some(endpoint) = endpoint else {
+                return Err(BridgeError::QuicConnect {
+                    target: dial,
+                    reason: format!("no UDP socket for the address family of {addr}"),
+                });
+            };
+            tracing::debug!(%addr, %server_name, "QUIC connecting");
+            let connecting = endpoint
+                .connect_with(client_config, addr, &server_name)
+                .map_err(|e| BridgeError::QuicConnect {
+                    target: dial.clone(),
+                    reason: e.to_string(),
+                })?;
+            match connecting.await {
+                Ok(conn) => Ok((conn, addr)),
+                Err(e) => {
+                    tracing::debug!(%addr, error = %e, "QUIC attempt failed");
+                    Err(classify_connection_error(&dial, &e))
+                }
+            }
+        }
     }
 
     /// UDP sockets in use (for diagnostics).
@@ -204,5 +260,111 @@ fn classify_connection_error(target: &str, e: &quinn::ConnectionError) -> Bridge
             target: target.to_owned(),
             reason,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[tokio::test]
+    async fn silent_first_address_does_not_block_the_next_one() {
+        crate::install_crypto_provider();
+        let dir = std::env::temp_dir().join(format!("quic-bridge-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pki = crate::certs::generate(&dir, &["test.local".into()]).unwrap();
+        let origin = crate::origin::OriginServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &pki.origin_cert,
+            &pki.origin_key,
+        )
+        .unwrap();
+        let origin_addr = origin.local_addr();
+        tokio::spawn(origin.run());
+
+        // Bound but never answers: a handshake to it can only time out.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+            [outbound]
+            use_webpki_roots = false
+            extra_ca = ["{}"]
+            connect_timeout_ms = 3000
+            [[route]]
+            domain = "test.local"
+            "#,
+            pki.ca_cert.display()
+        ))
+        .unwrap();
+        let connector = QuicConnector::new(&cfg.outbound).unwrap();
+        let target = UpstreamTarget {
+            dial: "test.local:443".into(),
+            server_name: "test.local".into(),
+        };
+
+        let started = Instant::now();
+        let (conn, remote) = tokio::time::timeout(
+            Duration::from_secs(3),
+            connector.connect_addrs(vec![silent_addr, origin_addr], &target),
+        )
+        .await
+        .expect("sequential attempts would hang on the silent address")
+        .unwrap();
+        assert_eq!(remote, origin_addr);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        conn.close(0u32.into(), b"");
+        drop(silent);
+    }
+
+    #[tokio::test]
+    async fn all_addresses_failing_reports_the_error() {
+        crate::install_crypto_provider();
+        let dir =
+            std::env::temp_dir().join(format!("quic-bridge-race-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pki = crate::certs::generate(&dir, &["test.local".into()]).unwrap();
+        let origin = crate::origin::OriginServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &pki.origin_cert,
+            &pki.origin_key,
+        )
+        .unwrap();
+        let origin_addr = origin.local_addr();
+        tokio::spawn(origin.run());
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+            [outbound]
+            use_webpki_roots = false
+            extra_ca = ["{}"]
+            [[route]]
+            domain = "test.local"
+            "#,
+            pki.ca_cert.display()
+        ))
+        .unwrap();
+        let connector = QuicConnector::new(&cfg.outbound).unwrap();
+        // The certificate does not cover this name: every attempt fails.
+        let target = UpstreamTarget {
+            dial: "wrong.invalid:443".into(),
+            server_name: "wrong.invalid".into(),
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            connector.connect_addrs(vec![origin_addr, origin_addr], &target),
+        )
+        .await
+        .expect("failed attempts must end the race, not hang");
+        assert!(
+            matches!(res, Err(BridgeError::UpstreamCertificate { .. })),
+            "{:?}",
+            res.err()
+        );
     }
 }

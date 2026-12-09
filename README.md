@@ -229,6 +229,8 @@ domain = "cloudflare-quic.com"   # QUIC на cloudflare-quic.com:443, серти
 - `outbound.extra_ca` / `use_webpki_roots` — доверенные корни. Отключить проверку сертификатов нельзя.
 - `connect_timeout_ms` (DNS + QUIC handshake), `response_timeout_ms` (ожидание заголовков ответа), `idle_timeout_ms`, `keep_alive_ms`.
 - `limits.body_buffer_chunks` — сколько фрагментов тела буферизуется до включения backpressure.
+- `limits.tunnel_idle_timeout_ms` (по умолчанию 30000) — CONNECT-туннель: после того как одна сторона закрыла передачу, вторая закрывается, если столько времени не передавала данных. Активная передача не обрывается.
+- Если DNS вернул несколько адресов, QUIC-попытки запускаются с интервалом 250 мс или сразу после неудачи предыдущей; побеждает первый успешный handshake. Общий срок по-прежнему `connect_timeout_ms`.
 
 ## Диагностика
 
@@ -278,6 +280,8 @@ cargo test
 | `direct_tcp_mode_reports_not_implemented` | 501 для `direct_tcp` |
 | `client_cancellation_does_not_break_the_bridge` | отмена клиентом доходит до origin как STOP_SENDING, соединение продолжает работать |
 | `upstream_status_codes_are_preserved` | статусы 201/404/418/503 |
+| `connect_port_is_used_as_the_quic_destination` | CONNECT на нестандартный порт без `upstream`: QUIC идёт на этот порт, а не на 443 |
+| `udp_counters_do_not_drop_when_a_quic_connection_closes` | UDP-счётчики (байты и датаграммы) не уменьшаются, когда QUIC-соединение закрывается |
 
 `tests/gateway.rs` — режим шлюза (туннель мост → QUIC → шлюз → TCP):
 
@@ -290,6 +294,10 @@ cargo test
 | `disallowed_port_is_refused_by_bridge` | порт вне `connect_ports` → 403 |
 | `unreachable_gateway_gives_diagnostic_without_tcp_fallback` | 502 `quic-connect-failed`, TCP к серверу не открывается |
 | `plain_http_on_gateway_route_is_not_supported` | `http://` на маршруте шлюза → 501 |
+| `active_upload_survives_after_server_finished_sending` | сервер закрыл свою сторону, клиент 2 с отправляет данные при тайм-ауте бездействия 300 мс: все данные доходят |
+| `idle_half_closed_tunnel_is_closed` | та же ситуация, но клиент молчит: туннель закрывается примерно через тайм-аут бездействия |
+
+Unit-тесты `outbound::quic`: первый адрес из DNS молчит, а подключение всё равно устанавливается со вторым; если отказывают все адреса, возвращается ошибка последней попытки.
 
 ## Структура
 
@@ -324,8 +332,7 @@ scripts/demo.sh, scripts/chrome.sh, scripts/run-gateway-local.sh
 - h3 0.0.8 добавляет к CONNECT псевдозаголовки `:scheme` и `:path`, чего RFC 9114 §4.4 не допускает. Наш шлюз их игнорирует, но со сторонними строгими HTTP/3-прокси совместимость не гарантирована.
 - Шлюз на этом компьютере не меняет того, что уходит в сеть (там всё равно TCP); для этого нужен внешний сервер.
 - Plain-HTTP запросы (`http://…`) всегда уходят upstream как `https://` по HTTP/3: другого HTTP/3 не бывает.
-- Upstream `:authority` — это хост без порта. Порт подключения задаёт `route.upstream`.
+- Порт назначения: внутри CONNECT-туннеля — порт из CONNECT (если он не 443, он попадает и в `:authority`); для обычных запросов и прямого TLS к мосту — 443. `route.upstream` переопределяет адрес подключения целиком.
 - CONNECT разрешён только на порт 443 разрешённых доменов. WebSocket и extended CONNECT (RFC 8441 / RFC 9220) не поддерживаются.
 - Upstream-соединение на каждый маршрут одно (RFC 9114 §3.3). Лимит одновременных потоков задаёт сервер (`MAX_STREAMS`); сверх него запросы ждут.
-- Счётчик `udp_tx_datagrams` учитывает только открытые соединения.
 - 0-RTT, миграция соединений, Alt-Svc discovery и HTTP/3 server push не реализованы.

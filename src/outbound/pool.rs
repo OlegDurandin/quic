@@ -53,7 +53,8 @@ pub struct Pool {
     next_id: AtomicU64,
 }
 
-/// Live statistics over currently open QUIC connections.
+/// QUIC statistics: number of open connections and UDP totals over all
+/// connections, open and closed.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LiveStats {
     pub open: u64,
@@ -160,14 +161,24 @@ impl Pool {
         let closing_conn = quinn_conn.clone();
         tokio::spawn(async move {
             let err = driver.wait_idle().await;
-            let stats = closing_conn.stats();
-            metrics
-                .udp_tx_bytes_closed
-                .fetch_add(stats.udp_tx.bytes, Ordering::Relaxed);
-            metrics
-                .udp_rx_bytes_closed
-                .fetch_add(stats.udp_rx.bytes, Ordering::Relaxed);
-            live.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            // Move the final numbers from "live" to "closed" under the live
+            // lock, which live_stats() also holds: a snapshot never counts
+            // this connection twice or not at all, so totals never go down.
+            let stats = {
+                let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
+                let stats = closing_conn.stats();
+                metrics
+                    .udp_tx_bytes_closed
+                    .fetch_add(stats.udp_tx.bytes, Ordering::Relaxed);
+                metrics
+                    .udp_rx_bytes_closed
+                    .fetch_add(stats.udp_rx.bytes, Ordering::Relaxed);
+                metrics
+                    .udp_tx_datagrams_closed
+                    .fetch_add(stats.udp_tx.datagrams, Ordering::Relaxed);
+                live.remove(&id);
+                stats
+            };
             if err.is_h3_no_error() {
                 tracing::info!(target: "quic_bridge::upstream", upstream_conn = id,
                     udp_tx_bytes = stats.udp_tx.bytes, udp_rx_bytes = stats.udp_rx.bytes,
@@ -191,9 +202,14 @@ impl Pool {
 
     pub fn live_stats(&self) -> LiveStats {
         let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        // Closed totals are read under the same lock the closing task holds
+        // while moving a connection from live to closed.
+        let m = &self.metrics;
         let mut s = LiveStats {
             open: live.len() as u64,
-            ..Default::default()
+            udp_tx_bytes: m.udp_tx_bytes_closed.load(Ordering::Relaxed),
+            udp_rx_bytes: m.udp_rx_bytes_closed.load(Ordering::Relaxed),
+            udp_tx_datagrams: m.udp_tx_datagrams_closed.load(Ordering::Relaxed),
         };
         for c in live.values() {
             let st = c.stats();

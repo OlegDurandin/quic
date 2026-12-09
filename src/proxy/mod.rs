@@ -31,9 +31,10 @@ impl BridgeState {
         let mut s = self.metrics.snapshot();
         let live = self.outbound.live_stats();
         s.quic_connections_open = live.open;
-        s.udp_tx_bytes += live.udp_tx_bytes;
-        s.udp_rx_bytes += live.udp_rx_bytes;
-        s.udp_tx_datagrams += live.udp_tx_datagrams;
+        // Totals over open and closed connections, read consistently.
+        s.udp_tx_bytes = live.udp_tx_bytes;
+        s.udp_rx_bytes = live.udp_rx_bytes;
+        s.udp_tx_datagrams = live.udp_tx_datagrams;
         s
     }
 }

@@ -37,6 +37,9 @@ extra_ca = ["certs/ca.pem"]
 body_buffer_chunks = 8
 max_header_bytes = 65536
 h2_max_concurrent_streams = 128
+# CONNECT tunnels: after one side closes, the other is closed once it has
+# been idle this long (active transfers are not cut).
+tunnel_idle_timeout_ms = 30000
 
 # Only these domains are forwarded; everything else gets 403.
 [[route]]

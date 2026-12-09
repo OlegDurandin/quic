@@ -143,6 +143,16 @@ async fn start_bridge(
     ports: &[u16],
     token_env: &str,
 ) -> (SocketAddr, Arc<BridgeState>) {
+    start_bridge_with(pki, gateway, ports, token_env, "").await
+}
+
+async fn start_bridge_with(
+    pki: &GeneratedPki,
+    gateway: &str,
+    ports: &[u16],
+    token_env: &str,
+    extra: &str,
+) -> (SocketAddr, Arc<BridgeState>) {
     let ports = ports
         .iter()
         .map(|p| p.to_string())
@@ -160,6 +170,7 @@ async fn start_bridge(
         addr = "{gateway}"
         server_name = "localhost"
         token_env = "{token_env}"
+        {extra}
         [[route]]
         domain = "localhost"
         mode = "http3_gateway"
@@ -370,4 +381,84 @@ async fn plain_http_on_gateway_route_is_not_supported() {
     let mut resp = String::new();
     tcp.read_to_string(&mut resp).await.unwrap();
     assert!(resp.starts_with("HTTP/1.1 501"), "{resp}");
+}
+
+/// Destination that closes its sending side at once and then reads until EOF.
+/// Reports how many bytes it received and when it saw EOF.
+async fn upload_sink() -> (
+    u16,
+    tokio::sync::oneshot::Receiver<(usize, std::time::Instant)>,
+) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        let _ = s.read_to_end(&mut got).await;
+        let _ = tx.send((got.len(), std::time::Instant::now()));
+    });
+    (port, rx)
+}
+
+const SHORT_IDLE: &str = "[limits]\n        tunnel_idle_timeout_ms = 300";
+
+#[tokio::test]
+async fn active_upload_survives_after_server_finished_sending() {
+    init();
+    let pki = certs::generate(&temp_dir(), &["test.local".into()]).unwrap();
+    let (port, done) = upload_sink().await;
+    let (gw_addr, _) = start_gateway(&pki, vec![port], true);
+    let (bridge, _) =
+        start_bridge_with(&pki, &gw_addr.to_string(), &[port], GOOD_ENV, SHORT_IDLE).await;
+
+    let (tcp, head) = connect(bridge, &format!("localhost:{port}")).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let (mut r, mut w) = tcp.into_split();
+    // The server has finished sending: the client sees EOF first.
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(2), r.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0);
+
+    // Upload for ~2 s, far longer than the 300 ms idle timeout, but never
+    // idle for that long.
+    let chunk = vec![7u8; 1024];
+    for _ in 0..20 {
+        w.write_all(&chunk).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    w.shutdown().await.unwrap();
+    let (received, _) = tokio::time::timeout(Duration::from_secs(5), done)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, 20 * 1024, "upload was cut");
+}
+
+#[tokio::test]
+async fn idle_half_closed_tunnel_is_closed() {
+    init();
+    let pki = certs::generate(&temp_dir(), &["test.local".into()]).unwrap();
+    let (port, done) = upload_sink().await;
+    let (gw_addr, _) = start_gateway(&pki, vec![port], true);
+    let (bridge, _) =
+        start_bridge_with(&pki, &gw_addr.to_string(), &[port], GOOD_ENV, SHORT_IDLE).await;
+
+    let (mut tcp, head) = connect(bridge, &format!("localhost:{port}")).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    tcp.write_all(b"partial").await.unwrap();
+    let started = std::time::Instant::now();
+    // The client keeps the connection open but sends nothing more: the
+    // bridge closes its side and the destination sees EOF.
+    let (received, at) = tokio::time::timeout(Duration::from_secs(5), done)
+        .await
+        .expect("idle tunnel was never closed")
+        .unwrap();
+    assert_eq!(received, 7);
+    assert!(at - started < Duration::from_secs(2), "{:?}", at - started);
+    drop(tcp);
 }

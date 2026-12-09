@@ -119,9 +119,10 @@ async fn gateway_tunnel(
         "CONNECT accepted; tunnelling over QUIC through the gateway"
     );
 
+    let idle = state.config.limits.tunnel_idle_timeout();
     tokio::spawn(async move {
         match hyper::upgrade::on(req).await {
-            Ok(upgraded) => tunnel::relay(TokioIo::new(upgraded), send, recv, tracker).await,
+            Ok(upgraded) => tunnel::relay(TokioIo::new(upgraded), send, recv, tracker, idle).await,
             Err(e) => tracker.set_error(format!("CONNECT upgrade failed: {e}")),
         }
     });
