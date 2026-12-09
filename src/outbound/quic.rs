@@ -291,7 +291,7 @@ mod tests {
             r#"
             [outbound]
             use_webpki_roots = false
-            extra_ca = ["{}"]
+            extra_ca = ['{}']
             connect_timeout_ms = 3000
             [[route]]
             domain = "test.local"
@@ -342,7 +342,7 @@ mod tests {
             r#"
             [outbound]
             use_webpki_roots = false
-            extra_ca = ["{}"]
+            extra_ca = ['{}']
             [[route]]
             domain = "test.local"
             "#,

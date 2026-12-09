@@ -76,12 +76,12 @@ async fn start_bridge(
         addr = "127.0.0.1:0"
 
         [tls]
-        cert = "{bc}"
-        key = "{bk}"
+        cert = '{bc}'
+        key = '{bk}'
 
         [outbound]
         use_webpki_roots = false
-        extra_ca = ["{ca}"]
+        extra_ca = ['{ca}']
         connect_timeout_ms = 1500
         response_timeout_ms = 10000
         {extra}
@@ -546,7 +546,7 @@ async fn certificate_name_mismatch_is_rejected() {
         addr = "127.0.0.1:0"
         [outbound]
         use_webpki_roots = false
-        extra_ca = ["{ca}"]
+        extra_ca = ['{ca}']
         connect_timeout_ms = 1500
         [[route]]
         domain = "{DOMAIN}"
@@ -732,11 +732,11 @@ async fn connect_port_is_used_as_the_quic_destination() {
         [listen]
         addr = "127.0.0.1:0"
         [tls]
-        cert = "{bc}"
-        key = "{bk}"
+        cert = '{bc}'
+        key = '{bk}'
         [outbound]
         use_webpki_roots = false
-        extra_ca = ["{ca}"]
+        extra_ca = ['{ca}']
         connect_timeout_ms = 3000
         [[route]]
         domain = "localhost"

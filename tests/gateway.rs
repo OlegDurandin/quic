@@ -164,7 +164,7 @@ async fn start_bridge_with(
         addr = "127.0.0.1:0"
         [outbound]
         use_webpki_roots = false
-        extra_ca = ["{ca}"]
+        extra_ca = ['{ca}']
         connect_timeout_ms = 1500
         [outbound.gateway]
         addr = "{gateway}"
