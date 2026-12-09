@@ -28,15 +28,18 @@ HTTP/3 origin
 | macOS (Apple Silicon / Intel) | `xcode-select --install` |
 | Linux (Debian/Ubuntu) | `sudo apt install build-essential` (если сборка `aws-lc-sys` попросит — ещё `cmake`) |
 | Linux (Fedora) | `sudo dnf install gcc make` |
+| Windows 10/11 (x86_64) | [Rust](https://rustup.rs) (toolchain MSVC), Visual Studio Build Tools с компонентом «Разработка классических приложений на C++», [NASM](https://www.nasm.us) в `PATH` (если сборка `aws-lc-sys` попросит — ещё CMake) |
 
 ```bash
 cd quic-bridge
 cargo build --release
 ```
 
-> Проверено на macOS ARM64. На Linux сборка и тесты в рамках этой работы **не запускались**. Платформенно-зависимого кода в проекте нет, но подтверждения пока тоже нет.
+> Вручную проверено на macOS ARM64. Linux и Windows проверяет CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) на `ubuntu-latest`, `macos-latest` и `windows-latest`: clippy, все тесты, release-сборка и smoke-тест бинарников (шлюз и мост на реальных сокетах). Результаты смотрите во вкладке Actions репозитория. В браузере на Linux и Windows мост не проверялся.
 
-## Как запустить: ChatGPT и Qwen в Chrome
+## Как запустить: ChatGPT и Qwen в Chrome (macOS, Linux)
+
+Для Windows см. раздел [«Как запустить на Windows»](#как-запустить-на-windows).
 
 Нужны два терминала. Все команды выполняются из папки `quic-bridge`.
 
@@ -113,6 +116,128 @@ domain = "*.example.com"
 | Сайт показывает «доступ запрещён» или капчу | Это анти-бот защита самого сайта, мост к этому отношения не имеет. Пройдите проверку вручную или подождите. |
 
 > Пока шлюз запущен на этом же компьютере, к сайтам по-прежнему уходит TCP из вашей сети. Чтобы наружу шёл только QUIC, шлюз нужно вынести на внешний сервер (см. «Шлюз: сайты без HTTP/3»).
+
+## Как запустить на Windows
+
+> На Windows проект целиком ещё не запускался. Сборку, тесты и запуск шлюза с мостом проверяет CI на `windows-latest` (вкладка Actions репозитория). Работа с Chrome и сами `.ps1`-скрипты вживую не проверялись. Если что-то не так, пришлите текст ошибки.
+
+Нужен Windows 10 или 11 (x86_64). Все команды выполняются в **PowerShell**.
+
+### Шаг 0. Подготовка (один раз)
+
+**1. Установите инструменты.** Проще всего через `winget`:
+
+```powershell
+winget install Git.Git
+winget install Rustlang.Rustup
+winget install NASM.NASM
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
+Зачем каждый:
+
+- Git — скачать проект.
+- Rust — компилятор. Нужен toolchain MSVC, он ставится по умолчанию.
+- NASM и Visual Studio Build Tools (компилятор C++) — для сборки криптобиблиотеки `aws-lc-rs`.
+
+Без `winget` всё это можно поставить вручную с сайтов: [git-scm.com](https://git-scm.com), [rustup.rs](https://rustup.rs), [nasm.us](https://www.nasm.us) и Visual Studio Build Tools (компонент «Разработка классических приложений на C++»).
+
+**2. Добавьте NASM в `PATH`.** Его установщик сам этого не делает:
+
+```powershell
+[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + ';C:\Program Files\NASM', 'User')
+```
+
+**3. Закройте и откройте PowerShell заново**, чтобы подхватились новые `PATH`. Проверьте:
+
+```powershell
+cargo --version
+nasm -v
+```
+
+**4. Скачайте и соберите проект:**
+
+```powershell
+git clone https://github.com/OlegDurandin/quic.git
+cd quic
+cargo build --release
+```
+
+Первая сборка занимает несколько минут.
+
+**5. Разрешите запуск скриптов.** По умолчанию PowerShell не запускает скрипты из файлов. Достаточно разрешить их для текущего пользователя:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+Если не хотите менять настройку насовсем, выполняйте в каждом новом окне `Set-ExecutionPolicy -Scope Process Bypass`.
+
+### Шаг 1. Запустить шлюз и мост (окно PowerShell 1)
+
+```powershell
+cd путь\к\quic
+.\scripts\run-gateway-local.ps1
+```
+
+Скрипт:
+
+- пересобирает проект;
+- при первом запуске создаёт тестовые сертификаты в `certs\` и токен шлюза в `certs\gateway-token` (доступ к файлу ограничен вашим пользователем);
+- запускает шлюз на UDP `127.0.0.1:4434` и мост на TCP `127.0.0.1:8444`.
+
+Когда всё готово, скрипт печатает:
+
+```
+gateway: UDP 127.0.0.1:4434   bridge: TCP 127.0.0.1:8444
+```
+
+Окно не закрывайте: в нём идут логи. Если брандмауэр Windows спросит про доступ к сети, можно отказать: мост и шлюз слушают только `127.0.0.1`, а сетевой доступ к ним не нужен.
+
+### Шаг 2. Открыть Chrome через мост (окно PowerShell 2)
+
+```powershell
+cd путь\к\quic
+.\scripts\chrome.ps1 -Config config.gateway.toml https://chatgpt.com/ https://chat.qwen.ai/
+```
+
+Откроется **отдельное окно Chrome со своим профилем** `%USERPROFILE%\.quic-bridge-chrome-profile`. Обычный Chrome и его профиль не затрагиваются. Через мост идут только домены из [config.gateway.toml](config.gateway.toml), остальные сайты открываются напрямую. Войти в аккаунты нужно один раз, при первом запуске.
+
+Chrome скрипт ищет в `Program Files` и `%LOCALAPPDATA%`. Если он установлен в другом месте, укажите путь:
+
+```powershell
+.\scripts\chrome.ps1 -Config config.gateway.toml -Chrome 'D:\Apps\Chrome\chrome.exe' https://chatgpt.com/
+```
+
+### Шаг 3. Убедиться, что трафик идёт через мост
+
+В окне 1 на каждую вкладку появляются строки `tunnel closed`. Или посмотрите счётчики в третьем окне:
+
+```powershell
+curl.exe -s http://127.0.0.1:8444/__bridge/metrics | findstr "connect_tunnels quic_connections udp"
+```
+
+Значение `quic_bridge_connect_tunnels_total` растёт с каждым туннелем, а `quic_connections_opened_total` остаётся равным 1.
+
+### Остановка
+
+1. Закройте окно Chrome.
+2. В окне 1 нажмите `Ctrl+C`: остановятся и мост, и шлюз.
+
+### Если не работает
+
+| Симптом | Что делать |
+|---|---|
+| `...cannot be loaded because running scripts is disabled` | Не разрешён запуск скриптов, см. шаг 0, пункт 5. |
+| `link.exe not found` при сборке | Не установлены Visual Studio Build Tools с компонентом C++ (шаг 0, пункт 1). |
+| Ошибка сборки `aws-lc-sys`, упоминается `nasm` | NASM не найден: проверьте `nasm -v` в **новом** окне PowerShell (шаг 0, пункт 2). Если в ошибке упоминается CMake, выполните `winget install Kitware.CMake`. |
+| `ERR_PROXY_CONNECTION_FAILED` в Chrome | Мост не запущен или упал: посмотрите окно 1 и повторите шаг 1. |
+| Chrome открылся без прокси | Окно с профилем `.quic-bridge-chrome-profile` уже было открыто. Закройте его и повторите шаг 2. |
+| Порт занят при старте | Найдите процесс командой `Get-NetTCPConnection -LocalPort 8444; Get-NetUDPEndpoint -LocalPort 4434`, завершите его через `Stop-Process -Id <OwningProcess>` и повторите шаг 1. |
+| В логе `tunnel refused … reason="bad-token"` | Мост и шлюз запущены с разными токенами. Запускайте их только через `run-gateway-local.ps1`. |
+| Сайт показывает «доступ запрещён» или капчу | Это защита самого сайта. Пройдите проверку вручную или подождите. |
+
+Обход ошибок ENOMEM в шлюзе (см. «Защитное ПО на macOS») рассчитан на macOS: коды ошибок Windows он не распознаёт и на Windows просто не срабатывает.
 
 ## Быстрый старт (локально, без VPS)
 
@@ -318,6 +443,8 @@ src/
   bridge/            заголовки, преобразование запроса и ответа, типы тел
 tests/e2e.rs, tests/gateway.rs
 scripts/demo.sh, scripts/chrome.sh, scripts/run-gateway-local.sh
+scripts/chrome.ps1, scripts/run-gateway-local.ps1   (Windows)
+.github/workflows/ci.yml                            CI: Linux, macOS, Windows
 ```
 
 Отличия от предложенной структуры:

@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      # aws-lc-sys (rustls crypto provider) builds C and assembly code;
+      # on Windows x86_64 that needs NASM.
+      - name: Install NASM (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+
+      - name: clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: test
+        run: cargo test --locked
+      - name: build release
+        run: cargo build --release --locked
+
+      - name: check shell scripts
+        if: runner.os != 'Windows'
+        shell: bash
+        run: for f in scripts/*.sh; do bash -n "$f"; done
+
+      - name: check PowerShell scripts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($f in Get-ChildItem scripts\*.ps1) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors) { $failed = $true; $errors | ForEach-Object { Write-Error "$($f.Name): $_" } }
+          }
+          if ($failed) { exit 1 }
+
+      # Real binaries, real sockets: gateway (UDP) + bridge (TCP), then the
+      # bridge's metrics endpoint must answer. No outside network needed.
+      - name: smoke test (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=target/release/quic-bridge
+          "$BIN" gen-certs --out certs --domain test.local
+          export QUIC_BRIDGE_GATEWAY_TOKEN=ci-smoke-token-0123456789
+          "$BIN" gateway --listen 127.0.0.1:4434 --cert certs/origin.pem --key certs/origin-key.pem & GW=$!
+          "$BIN" run --config config.gateway.toml & BR=$!
+          trap 'kill $GW $BR 2>/dev/null || true' EXIT
+          for i in $(seq 50); do
+            curl -fsS http://127.0.0.1:8444/__bridge/metrics > metrics.txt && break
+            sleep 0.2
+          done
+          grep quic_bridge_connect_tunnels_total metrics.txt
+          "$BIN" chrome-flags --config config.gateway.toml | grep -q -- --proxy-pac-url=
+
+      - name: smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = 'target\release\quic-bridge.exe'
+          & $bin gen-certs --out certs --domain test.local
+          if ($LASTEXITCODE) { exit 1 }
+          $env:QUIC_BRIDGE_GATEWAY_TOKEN = 'ci-smoke-token-0123456789'
+          $gw = Start-Process $bin -ArgumentList 'gateway','--listen','127.0.0.1:4434','--cert','certs\origin.pem','--key','certs\origin-key.pem' -PassThru -NoNewWindow
+          $br = Start-Process $bin -ArgumentList 'run','--config','config.gateway.toml' -PassThru -NoNewWindow
+          try {
+            $ok = $false
+            foreach ($i in 1..50) {
+              try {
+                $m = Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8444/__bridge/metrics
+                if ($m.Content -match 'quic_bridge_connect_tunnels_total') { $ok = $true; break }
+              } catch { Start-Sleep -Milliseconds 200 }
+            }
+            if (-not $ok) { throw 'bridge metrics endpoint did not answer' }
+            $flags = @(& $bin chrome-flags --config config.gateway.toml)
+            if (-not ($flags -match '^--proxy-pac-url=')) { throw 'chrome-flags printed no PAC flag' }
+            Write-Host 'smoke test passed'
+          } finally {
+            Stop-Process -Id $gw.Id, $br.Id -Force -ErrorAction SilentlyContinue
+          }
